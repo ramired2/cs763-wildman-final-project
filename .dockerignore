@@ -1,34 +1,30 @@
-# Include any files or directories that you don't want to be copied to your
-# container here (e.g., local build artifacts, temporary files, etc.).
-#
-# For more help, visit the .dockerignore file reference guide at
-# https://docs.docker.com/go/build-context-dockerignore/
+# Version control and local tooling
+.git
+.github
+.idea
+.vscode
+**/.DS_Store
 
-**/.classpath
-**/.dockerignore
-**/.env
-**/.git
-**/.gitignore
-**/.project
-**/.settings
-**/.toolstarget
-**/.vs
-**/.vscode
-**/.next
-**/.cache
-**/*.*proj.user
-**/*.dbmdl
-**/*.jfm
-**/charts
-**/docker-compose*
-**/compose.y*ml
+# Build outputs and dependencies
 **/target
-**/Dockerfile*
 **/node_modules
-**/npm-debug.log
-**/obj
-**/secrets.dev.yaml
-**/values.dev.yaml
 **/vendor
-LICENSE
-README.md
+
+# Local databases and application data
+functional-codebase/data
+**/*.db
+**/*.mv.db
+
+# Local configuration and secrets
+.env
+.env.*
+**/*.pem
+**/*.key
+**/secrets*
+
+# Project artifacts not required by the build
+archive
+project-1
+"pipeline logs"
+.ai_logs
+*.md

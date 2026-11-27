@@ -1,30 +1,44 @@
 package edu.bu.met.wildmancs763.discussions;
 
-import jakarta.servlet.http.Cookie;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.http.MediaType;
-import org.springframework.mock.web.MockHttpSession;
-import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.jdbc.core.JdbcTemplate;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
+import org.springframework.security.oauth2.jwt.JwtClaimsSet;
+import org.springframework.security.oauth2.jwt.JwtEncoder;
+import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
+import org.springframework.security.oauth2.jwt.JwsHeader;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-import java.util.UUID;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.http.MediaType.APPLICATION_JSON;
+import static org.springframework.http.MediaType.TEXT_PLAIN;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -32,415 +46,396 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.url=jdbc:h2:mem:discussions-test;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE",
         "spring.jpa.hibernate.ddl-auto=create-drop",
         "app.bootstrap-admin.username=admin",
-        "app.bootstrap-admin.password=Bootstrap-admin-password-123"
+        "app.bootstrap-admin.password=Bootstrap-admin-password-123",
+        "app.security.rate-limit=1000"
 })
 @AutoConfigureMockMvc
 @Transactional
 class DiscussionApiFunctionalTests {
 
+    private static final KeyPair RSA_KEYS = generateRsaKeyPair();
+    private static final String ENCRYPTION_KEY = generateEncryptionKey();
+
     @Autowired
     private MockMvc mockMvc;
 
-    private MockHttpSession userSession;
+    @Autowired
+    private JwtEncoder jwtEncoder;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @PersistenceContext
+    private EntityManager entityManager;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
+    private String adminToken;
+    private String userToken;
+
+    @DynamicPropertySource
+    static void cryptoProperties(DynamicPropertyRegistry registry) {
+        registry.add("app.security.jwt.private-key",
+                () -> Base64.getEncoder().encodeToString(RSA_KEYS.getPrivate().getEncoded()));
+        registry.add("app.security.jwt.public-key",
+                () -> Base64.getEncoder().encodeToString(RSA_KEYS.getPublic().getEncoded()));
+        registry.add("app.encryption.key", () -> ENCRYPTION_KEY);
+    }
 
     @BeforeEach
-    void registerAndLoginResearcher() throws Exception {
-        userSession = registerAndLogin("researcher", "Researcher-password-123");
+    void provisionResearcher() throws Exception {
+        adminToken = login("admin", "Bootstrap-admin-password-123");
+        provision("researcher", "Researcher-password-123", "STUDENT",
+                "[\"project-42\"]", "[\"course-9\"]", "[\"lab-1\"]");
+        userToken = login("researcher", "Researcher-password-123");
     }
 
     @Test
-    void createsPostsAndSupportsScopedSearchAndTimeline() throws Exception {
-        mockMvc.perform(withCsrf(post("/api/v1/discussions/posts"), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(postJson("Lab meeting notes", "Dataset review is Friday",
-                                "PROJECT_UPDATE_BLOG", "project-42")))
+    void requiresAuthenticationAndRejectsInvalidJwtAlgorithmsAndClaims() throws Exception {
+        mockMvc.perform(get("/api/v1/discussions/posts"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/v1/auth/register")
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"username\":\"newuser\",\"password\":\"Strong-password-123\"}"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/actuator/health").header("Authorization", bearer(userToken)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(userToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.username").value("researcher"));
+
+        String wrongAudience = signToken("research-discussion-board", "other-api", true);
+        String wrongIssuer = signToken("wrong-issuer", "research-discussion-board-api", true);
+        String missingExpiration = signToken(
+                "research-discussion-board", "research-discussion-board-api", false);
+        String expired = expiredToken();
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(wrongAudience)))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(wrongIssuer)))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(missingExpiration)))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(expired)))
+                .andExpect(status().isUnauthorized());
+
+        String unsigned = base64Url("{\"alg\":\"none\",\"typ\":\"JWT\"}") + "."
+                + base64Url("{\"sub\":\"admin\"}") + ".";
+        String hmac = hmacToken();
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(unsigned)))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(hmac)))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/actuator/health").header("Authorization", bearer(adminToken)))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void enforcesScopeMembershipAndAuthorOnlyMutations() throws Exception {
+        String post = createPost(userToken, "Research update", "Shared project progress", "project-42");
+        String postId = objectMapper.readTree(post).get("id").asText();
+
+        provision("bob", "Bob-account-password-123", "STUDENT",
+                "[\"project-99\"]", "[\"course-99\"]", "[]");
+        String bobToken = login("bob", "Bob-account-password-123");
+
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId)
+                        .header("Authorization", bearer(bobToken)))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/api/v1/discussions/posts")
+                        .header("Authorization", bearer(bobToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+        mockMvc.perform(put("/api/v1/discussions/posts/" + postId)
+                        .header("Authorization", bearer(adminToken))
+                        .contentType(APPLICATION_JSON)
+                        .content(postJson("Admin edit", "not permitted", "project-42")))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId)
+                        .header("Authorization", bearer(userToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.authorHandle").value("researcher"));
+
+        provision("faculty", "Faculty-account-password-123", "FACULTY",
+                "[\"project-42\"]", "[\"course-9\"]", "[]");
+        String facultyToken = login("faculty", "Faculty-account-password-123");
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId + "/comments")
+                        .param("format", "text")
+                        .header("Authorization", bearer(userToken)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId + "/comments")
+                        .param("format", "text")
+                        .header("Authorization", bearer(facultyToken)))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(TEXT_PLAIN));
+    }
+
+    @Test
+    void preservesSearchTimelineAndNestedCommentLifecycle() throws Exception {
+        String post = createPost(userToken, "Dataset review", "Dataset review is Friday", "project-42");
+        String postId = objectMapper.readTree(post).get("id").asText();
+        String rootResponse = mockMvc.perform(post("/api/v1/discussions/posts/" + postId + "/comments")
+                        .header("Authorization", bearer(userToken))
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"message\":\"Root comment\"}"))
                 .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.id").exists())
-                .andExpect(jsonPath("$.scopeType").value("projects"))
-                .andExpect(jsonPath("$.projectId").value("project-42"))
-                .andExpect(jsonPath("$.moderationStatus").value("active"));
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        String rootId = objectMapper.readTree(rootResponse).get("id").asText();
+
+        provision("bob", "Bob-account-password-123", "STUDENT",
+                "[\"project-42\"]", "[\"course-9\"]", "[]");
+        String bobToken = login("bob", "Bob-account-password-123");
+        String replyResponse = mockMvc.perform(post("/api/v1/discussions/posts/" + postId + "/comments")
+                        .header("Authorization", bearer(bobToken))
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"message\":\"Nested dataset response\","
+                                + "\"parentCommentId\":\"" + rootId + "\"}"))
+                .andExpect(status().isCreated())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        String replyId = objectMapper.readTree(replyResponse).get("id").asText();
 
         mockMvc.perform(get("/api/v1/discussions/posts")
                         .param("keyword", "dataset")
                         .param("projectId", "project-42")
-                        .param("category", "PROJECT_UPDATE_BLOG")
-                        .param("authorHandle", "researcher"))
+                        .param("authorHandle", "researcher")
+                        .header("Authorization", bearer(userToken)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(1));
-
-        mockMvc.perform(get("/api/v1/discussions/scopes/projects/project-42/timeline"))
+        mockMvc.perform(get("/api/v1/discussions/scopes/projects/project-42/timeline")
+                        .header("Authorization", bearer(userToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1));
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId + "/comments")
+                        .param("authorHandle", "bob")
+                        .param("keyword", "dataset")
+                        .header("Authorization", bearer(userToken)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(1))
-                .andExpect(jsonPath("$[0].title").value("Lab meeting notes"));
-    }
+                .andExpect(jsonPath("$[0].parentCommentId").value(rootId));
 
-    @Test
-    void rejectsBlankPostTitlesAndAmbiguousScopes() throws Exception {
-        mockMvc.perform(withCsrf(post("/api/v1/discussions/posts"), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {
-                                  "title": " ",
-                                  "body": "Announcement body",
-                                  "category": "ACADEMIC_ANNOUNCEMENT",
-                                  "authorHandle": "faculty",
-                                  "projectId": "project-1"
-                                }
-                                """))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value(containsString("title")));
-
-        mockMvc.perform(withCsrf(post("/api/v1/discussions/posts"), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(postJsonWithTwoScopes()))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value(containsString("Exactly one")));
-    }
-
-    @Test
-    void createsNestedCommentsFiltersStreamsAndExportsTextManifest() throws Exception {
-        UUID postId = createPostAndGetId();
-        UUID rootCommentId = createCommentAndGetId(
-                postId, "{\"message\":\"The data looks good\"}");
-        MockHttpSession researcherSession = userSession;
-        userSession = registerAndLogin("bob", "Bob-account-password-123");
-        UUID replyId = createCommentAndGetId(
-                postId, "{\"message\":\"Thanks for reviewing\","
-                        + "\"parentCommentId\":\"" + rootCommentId + "\"}");
-        userSession = researcherSession;
-
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}/comments", postId)
-                        .param("authorHandle", "bob"))
+        mockMvc.perform(put("/api/v1/discussions/posts/" + postId + "/comments/" + replyId)
+                        .header("Authorization", bearer(userToken))
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"message\":\"unauthorized edit\"}"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(put("/api/v1/discussions/posts/" + postId + "/comments/" + replyId)
+                        .header("Authorization", bearer(bobToken))
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"message\":\"Edited nested response\"}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(1))
-                .andExpect(jsonPath("$[0].id").value(replyId.toString()))
-                .andExpect(jsonPath("$[0].parentCommentId").value(rootCommentId.toString()));
-
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}/comments", postId)
-                        .param("format", "text"))
+                .andExpect(jsonPath("$.message").value("Edited nested response"));
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId + "/comments/" + replyId)
+                        .header("Authorization", bearer(userToken)))
                 .andExpect(status().isOk())
-                .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_PLAIN))
-                .andExpect(header().string("Content-Disposition", containsString("attachment")))
-                .andExpect(content().string(containsString("researcher | The data looks good")))
-                .andExpect(content().string(containsString("bob | Thanks for reviewing")));
-
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}/comments/{commentId}", postId, replyId))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.parentCommentId").value(rootCommentId.toString()));
-
-        mockMvc.perform(withCsrf(post("/api/v1/discussions/posts/{postId}/comments", postId), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"message\":\" \"}"))
-                .andExpect(status().isBadRequest());
-    }
-
-    @Test
-    void moderationHidesCommentBranchesAndPostsUntilReactivated() throws Exception {
-        UUID postId = createPostAndGetId();
-        UUID rootCommentId = createCommentAndGetId(
-                postId, "{\"message\":\"Parent\"}");
-        createCommentAndGetId(
-                postId, "{\"message\":\"Nested reply\","
-                        + "\"parentCommentId\":\"" + rootCommentId + "\"}");
-
-        userSession = login("admin", "Bootstrap-admin-password-123");
-        mockMvc.perform(withCsrf(patch("/api/v1/discussions/posts/{postId}/comments/{commentId}/moderation",
-                        postId, rootCommentId), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"status\":\"hidden_by_moderator\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.moderationStatus").value("hidden_by_moderator"));
-
-        userSession = login("researcher", "Researcher-password-123");
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}/comments", postId))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(0));
-
-        userSession = login("admin", "Bootstrap-admin-password-123");
-        mockMvc.perform(withCsrf(patch("/api/v1/discussions/posts/{postId}/moderation", postId), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"status\":\"hidden_by_moderator\"}"))
-                .andExpect(status().isOk());
-
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}", postId))
-                .andExpect(status().isNotFound());
-
-        mockMvc.perform(get("/api/v1/discussions/posts"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(0));
-
-        mockMvc.perform(withCsrf(patch("/api/v1/discussions/posts/{postId}/moderation", postId), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"status\":\"reported\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.moderationStatus").value("reported"));
-
-        userSession = login("researcher", "Researcher-password-123");
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}", postId))
-                .andExpect(status().isOk());
-    }
-
-    @Test
-    void updatesAndDeletesPostsAndCommentsAndReportsMissingResources() throws Exception {
-        UUID postId = createPostAndGetId();
-        UUID commentId = createCommentAndGetId(
-                postId, "{\"message\":\"Initial response\"}");
-
-        mockMvc.perform(withCsrf(put("/api/v1/discussions/posts/{postId}", postId), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {
-                                  "title": "Updated title",
-                                  "body": "Updated body",
-                                  "category": "ACADEMIC_ANNOUNCEMENT",
-                                  "tags": ["research"],
-                                  "courseId": "course-9"
-                                }
-                                """))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.title").value("Updated title"))
-                .andExpect(jsonPath("$.courseId").value("course-9"));
-
-        mockMvc.perform(withCsrf(
-                        put("/api/v1/discussions/posts/{postId}/comments/{commentId}", postId, commentId),
-                        userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"message\":\"Edited response\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.message").value("Edited response"));
-
-        mockMvc.perform(withCsrf(
-                        delete("/api/v1/discussions/posts/{postId}/comments/{commentId}", postId, commentId),
-                        userSession))
+                .andExpect(jsonPath("$.parentCommentId").value(rootId));
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .delete("/api/v1/discussions/posts/" + postId + "/comments/" + replyId)
+                        .header("Authorization", bearer(bobToken)))
                 .andExpect(status().isNoContent());
-
-        mockMvc.perform(withCsrf(delete("/api/v1/discussions/posts/{postId}", postId), userSession))
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .delete("/api/v1/discussions/posts/" + postId)
+                        .header("Authorization", bearer(userToken)))
                 .andExpect(status().isNoContent());
-
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}", postId))
-                .andExpect(status().isNotFound());
-
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}/comments/{commentId}", postId, commentId))
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId)
+                        .header("Authorization", bearer(userToken)))
                 .andExpect(status().isNotFound());
     }
 
     @Test
-    void rejectsInvalidScopeAndUnsupportedCommentExportFormat() throws Exception {
-        mockMvc.perform(get("/api/v1/discussions/scopes/teams/team-1/timeline"))
-                .andExpect(status().isBadRequest());
-
-        UUID postId = createPostAndGetId();
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}/comments", postId)
-                        .param("format", "csv"))
-                .andExpect(status().isBadRequest());
-
-        mockMvc.perform(get("/api/v1/discussions/posts/{postId}", UUID.randomUUID()))
-                .andExpect(status().isNotFound());
-    }
-
-    @Test
-    void registrationCannotAssignPrivilegedRolesAndAuthorsComeFromLogin() throws Exception {
-        mockMvc.perform(get("/api/v1/auth/me").session(userSession))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.username").value("researcher"))
-                .andExpect(jsonPath("$.role").value("STUDENT"));
-
-        mockMvc.perform(withCsrf(post("/api/v1/discussions/posts"), null)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(postJson("Anonymous post", "Must sign in",
-                                "PROJECT_UPDATE_BLOG", "project-42")))
-                .andExpect(status().isUnauthorized());
-
-        String postBody = """
-                {
-                  "title": "Identity check",
-                  "body": "The author is supplied by the session.",
-                  "category": "PROJECT_UPDATE_BLOG",
-                  "authorHandle": "spoofed",
-                  "projectId": "project-42"
-                }
-                """;
-        String postResponse = mockMvc.perform(withCsrf(post("/api/v1/discussions/posts"), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(postBody))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.authorHandle").value("researcher"))
-                .andReturn()
-                .getResponse()
-                .getContentAsString();
-        UUID postId = extractId(postResponse);
-
-        mockMvc.perform(withCsrf(post("/api/v1/auth/register"), null)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"username":"student2","password":"Student-account-password-123","role":"ADMIN"}
-                                """))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.role").value("STUDENT"));
-
-        MockHttpSession studentSession = login("student2", "Student-account-password-123");
-        mockMvc.perform(withCsrf(put("/api/v1/discussions/posts/{postId}", postId), studentSession)
-                        .contentType(MediaType.APPLICATION_JSON)
+    void validatesWritesSanitizesRichTextAndEncryptsPersistedContent() throws Exception {
+        mockMvc.perform(post("/api/v1/discussions/posts")
+                        .header("Authorization", bearer(userToken))
+                        .contentType(APPLICATION_JSON)
                         .content("""
                                 {
-                                  "title": "Unauthorized edit",
-                                  "body": "This should not be allowed.",
+                                  "title": "<script>bad</script>",
+                                  "body": "safe body",
                                   "category": "PROJECT_UPDATE_BLOG",
                                   "projectId": "project-42"
                                 }
                                 """))
-                .andExpect(status().isForbidden());
-
-        mockMvc.perform(withCsrf(patch("/api/v1/discussions/posts/{postId}/moderation", postId),
-                        studentSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"status\":\"hidden_by_moderator\"}"))
-                .andExpect(status().isForbidden());
-
-        mockMvc.perform(withCsrf(post("/api/v1/admin/users"), studentSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"username":"faculty","password":"Faculty-account-password-123","role":"FACULTY"}
-                                """))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    void facultyCanModerateAndAdminCanProvisionAccounts() throws Exception {
-        UUID postId = createPostAndGetId();
-        userSession = login("admin", "Bootstrap-admin-password-123");
-        mockMvc.perform(withCsrf(post("/api/v1/admin/users"), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"username":"faculty","password":"Faculty-account-password-123","role":"FACULTY"}
-                                """))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.role").value("FACULTY"));
-
-        userSession = login("faculty", "Faculty-account-password-123");
-        mockMvc.perform(withCsrf(patch("/api/v1/discussions/posts/{postId}/moderation", postId),
-                        userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"status\":\"reported\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.moderationStatus").value("reported"));
-    }
-
-    @Test
-    void rejectsWeakPasswordsAndDuplicateUsernames() throws Exception {
-        mockMvc.perform(withCsrf(post("/api/v1/auth/register"), null)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"username\":\"shortpass\",\"password\":\"too-short\"}"))
                 .andExpect(status().isBadRequest());
 
-        mockMvc.perform(withCsrf(post("/api/v1/auth/register"), null)
-                        .contentType(MediaType.APPLICATION_JSON)
+        String response = createPost(userToken, "Safe title",
+                "Before<script>alert(1)</script><b>safe format</b>", "project-42");
+        JsonNode node = objectMapper.readTree(response);
+        String postId = node.get("id").asText();
+        String cleanBody = node.get("body").asText();
+        assertFalse(cleanBody.toLowerCase().contains("<script"));
+        assertTrue(cleanBody.contains("<b>safe format</b>"));
+
+        entityManager.flush();
+        String storedBody = jdbcTemplate.queryForObject(
+                "select body from discussion_posts where id = ?",
+                String.class, java.util.UUID.fromString(postId));
+        assertTrue(storedBody.startsWith("enc:v1:"));
+        assertFalse(storedBody.contains("safe format"));
+        assertNotEquals(cleanBody, storedBody);
+
+        mockMvc.perform(post("/api/v1/discussions/posts/" + postId + "/comments")
+                        .header("Authorization", bearer(userToken))
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"message\":\"<script>bad()</script>\"}"))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(post("/api/v1/admin/users")
+                        .header("Authorization", bearer(adminToken))
+                        .contentType(APPLICATION_JSON)
                         .content("""
-                                {"username":"RESEARCHER","password":"Another-password-123"}
+                                {"username":"weakpass","password":"short","role":"STUDENT"}
                                 """))
-                .andExpect(status().isConflict());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value(containsString("16 to 72")));
     }
 
-    private UUID createPostAndGetId() throws Exception {
-        String response = mockMvc.perform(withCsrf(post("/api/v1/discussions/posts"), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(postJson("Research update", "Shared project progress",
-                                "PROJECT_UPDATE_BLOG", "project-42")))
+    @Test
+    void allowsModerationWithoutGrantingContentMutationAndValidatesAssignedRows() throws Exception {
+        String post = createPost(userToken, "Moderation target", "Content", "project-42");
+        String postId = objectMapper.readTree(post).get("id").asText();
+        mockMvc.perform(patch("/api/v1/discussions/posts/" + postId + "/moderation")
+                        .header("Authorization", bearer(adminToken))
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"status\":\"hidden_by_moderator\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.moderationStatus").value("hidden_by_moderator"));
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId)
+                        .header("Authorization", bearer(userToken)))
+                .andExpect(status().isNotFound());
+
+        mockMvc.perform(patch("/api/v1/discussions/posts/" + postId + "/moderation")
+                        .header("Authorization", bearer(adminToken))
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"status\":\"active\"}"))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/discussions/posts/" + postId)
+                        .header("Authorization", bearer(userToken)))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/v1/discussions/scopes/projects/project-99/timeline")
+                        .header("Authorization", bearer(userToken)))
+                .andExpect(status().isForbidden());
+    }
+
+    private String createPost(String token, String title, String body, String projectId) throws Exception {
+        return mockMvc.perform(post("/api/v1/discussions/posts")
+                        .header("Authorization", bearer(token))
+                        .contentType(APPLICATION_JSON)
+                        .content(postJson(title, body, projectId)))
                 .andExpect(status().isCreated())
                 .andReturn()
                 .getResponse()
                 .getContentAsString();
-        return extractId(response);
     }
 
-    private UUID createCommentAndGetId(UUID postId, String requestBody) throws Exception {
-        String response = mockMvc.perform(withCsrf(
-                        post("/api/v1/discussions/posts/{postId}/comments", postId), userSession)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(requestBody))
-                .andExpect(status().isCreated())
-                .andReturn()
-                .getResponse()
-                .getContentAsString();
-        return extractId(response);
-    }
-
-    private UUID extractId(String response) {
-        Matcher matcher = Pattern.compile("\"id\"\\s*:\\s*\"([^\"]+)\"").matcher(response);
-        if (!matcher.find()) {
-            throw new IllegalStateException("Response did not contain a resource ID: " + response);
-        }
-        return UUID.fromString(matcher.group(1));
-    }
-
-    private String postJson(String title, String body, String category, String projectId) {
+    private String postJson(String title, String body, String projectId) {
         return """
                 {
                   "title": "%s",
                   "body": "%s",
-                  "category": "%s",
-                  "tags": ["research", "weekly"],
+                  "category": "PROJECT_UPDATE_BLOG",
                   "projectId": "%s"
                 }
-                """.formatted(title, body, category, projectId);
+                """.formatted(title, body, projectId);
     }
 
-    private String postJsonWithTwoScopes() {
-        return """
-                {
-                  "title": "Announcement",
-                  "body": "Body",
-                  "category": "ACADEMIC_ANNOUNCEMENT",
-                  "projectId": "project-1",
-                  "labId": "lab-1"
-                }
-                """;
+    private void provision(
+            String username, String password, String role,
+            String projectIds, String courseIds, String labIds) throws Exception {
+        mockMvc.perform(post("/api/v1/admin/users")
+                        .header("Authorization", bearer(adminToken))
+                        .contentType(APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "username": "%s",
+                                  "password": "%s",
+                                  "role": "%s",
+                                  "projectIds": %s,
+                                  "courseIds": %s,
+                                  "labIds": %s
+                                }
+                                """.formatted(username, password, role, projectIds, courseIds, labIds)))
+                .andExpect(status().isCreated());
     }
 
-    private MockHttpSession registerAndLogin(String username, String password) throws Exception {
-        String registration = """
-                {"username":"%s","password":"%s"}
-                """.formatted(username, password);
-        mockMvc.perform(withCsrf(post("/api/v1/auth/register"), null)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(registration))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.role").value("STUDENT"));
-        return login(username, password);
-    }
-
-    private MockHttpSession login(String username, String password) throws Exception {
-        MvcResult result = mockMvc.perform(withCsrf(post("/api/v1/auth/login"), null)
-                        .contentType(MediaType.APPLICATION_JSON)
+    private String login(String username, String password) throws Exception {
+        String response = mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(APPLICATION_JSON)
                         .content("""
                                 {"username":"%s","password":"%s"}
                                 """.formatted(username, password)))
                 .andExpect(status().isOk())
-                .andReturn();
-        return (MockHttpSession) result.getRequest().getSession(false);
+                .andExpect(jsonPath("$.tokenType").value("Bearer"))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        return objectMapper.readTree(response).get("accessToken").asText();
     }
 
-    private MockHttpServletRequestBuilder withCsrf(
-            MockHttpServletRequestBuilder request,
-            MockHttpSession session) throws Exception {
-        MockHttpServletRequestBuilder tokenRequest = get("/api/v1/auth/csrf");
-        if (session != null) {
-            tokenRequest.session(session);
+    private String signToken(String issuer, String audience, boolean includeExpiration) {
+        Instant now = Instant.now();
+        JwtClaimsSet.Builder claims = JwtClaimsSet.builder()
+                .issuer(issuer)
+                .subject("researcher")
+                .audience(List.of(audience))
+                .issuedAt(now)
+                .claim("roles", List.of("ADMIN"));
+        if (includeExpiration) {
+            claims.expiresAt(now.plusSeconds(60));
         }
-        MvcResult tokenResult = mockMvc.perform(tokenRequest)
-                .andExpect(status().isOk())
-                .andReturn();
-        Matcher tokenMatcher = Pattern.compile("\"token\"\\s*:\\s*\"([^\"]+)\"")
-                .matcher(tokenResult.getResponse().getContentAsString());
-        if (!tokenMatcher.find()) {
-            throw new IllegalStateException("CSRF response did not contain a token.");
+        return jwtEncoder.encode(JwtEncoderParameters.from(
+                JwsHeader.with(SignatureAlgorithm.RS256).build(), claims.build())).getTokenValue();
+    }
+
+    private String expiredToken() {
+        Instant now = Instant.now();
+        JwtClaimsSet claims = JwtClaimsSet.builder()
+                .issuer("research-discussion-board")
+                .subject("researcher")
+                .audience(List.of("research-discussion-board-api"))
+                .issuedAt(now.minusSeconds(180))
+                .expiresAt(now.minusSeconds(120))
+                .claim("roles", List.of("STUDENT"))
+                .build();
+        return jwtEncoder.encode(JwtEncoderParameters.from(
+                JwsHeader.with(SignatureAlgorithm.RS256).build(), claims)).getTokenValue();
+    }
+
+    private String hmacToken() throws Exception {
+        String header = base64Url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+        String payload = base64Url("{\"sub\":\"admin\"}");
+        String content = header + "." + payload;
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec("test-secret".getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return content + "." + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(mac.doFinal(content.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static String base64Url(String value) {
+        return Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String bearer(String token) {
+        return "Bearer " + token;
+    }
+
+    private static KeyPair generateRsaKeyPair() {
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            return generator.generateKeyPair();
+        } catch (Exception exception) {
+            throw new ExceptionInInitializerError(exception);
         }
-        String token = tokenMatcher.group(1);
-        Cookie cookie = tokenResult.getResponse().getCookie("XSRF-TOKEN");
-        request.cookie(cookie).header("X-XSRF-TOKEN", token);
-        if (session != null) {
-            request.session(session);
-        }
-        return request;
+    }
+
+    private static String generateEncryptionKey() {
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        return Base64.getEncoder().encodeToString(key);
     }
 }

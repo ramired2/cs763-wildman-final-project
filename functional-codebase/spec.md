@@ -31,4 +31,30 @@ Description: Post an interactive comment response under a targeted primary annou
 
 Endpoint: /api/v1/discussions/posts/{post_id}/comments/{comment_id}
 Verbs: PUT, DELETE, GET
-Description: Edit, delete, or fetch a specific nested comment text record. 
+Description: Edit, delete, or fetch a specific nested comment text record.
+
+## Security and local configuration
+
+The service is stateless: only `POST /api/v1/auth/login` is public. Login returns a
+short-lived RS256 bearer token. All other API and actuator requests require a valid
+token; issuer, audience, expiration, and signature are verified, and the verifier
+accepts RS256 only. Account creation is admin-only. Non-admin users can access
+discussion rows only for project, course, or lab IDs assigned by an administrator.
+Authors alone may edit or delete their own posts and comments; moderators use the
+separate moderation endpoints.
+
+Before starting the application, configure these environment variables:
+
+- `JWT_PRIVATE_KEY_BASE64`: Base64-encoded PKCS#8 RSA private key.
+- `JWT_PUBLIC_KEY_BASE64`: Base64-encoded X.509 RSA public key matching the private key.
+- `APP_ENCRYPTION_KEY_BASE64`: Base64-encoded 32-byte AES key for encrypted post/comment text.
+- `BOOTSTRAP_ADMIN_USERNAME` and `BOOTSTRAP_ADMIN_PASSWORD`: optional initial admin;
+  both must be set together. The password must satisfy the 16-character policy.
+
+For example, generate matching RSA keys with OpenSSL (`genpkey` and `pkey -pubout`),
+convert the private key to PKCS#8 DER and the public key to X.509 DER, then Base64
+encode those DER files into the corresponding shell environment variables. Generate
+the AES value with a cryptographically secure random source (for example,
+`openssl rand -base64 32`). Do not commit generated keys, environment files, or
+secret values. `API_RATE_LIMIT` can optionally override the default limit of 50
+requests per identity per rolling minute.

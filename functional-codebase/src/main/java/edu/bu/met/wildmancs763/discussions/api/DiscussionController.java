@@ -26,6 +26,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
@@ -56,7 +57,8 @@ public class DiscussionController {
     public ResponseEntity<PostResponse> createPost(
             @Valid @RequestBody PostRequest request,
             Authentication authentication) {
-        PostResponse response = discussionService.createPost(request, authentication.getName());
+        PostResponse response = discussionService.createPost(
+                request, authentication.getName(), isAdministrator(authentication));
         return ResponseEntity.created(ServletUriComponentsBuilder.fromCurrentRequest()
                         .path("/{postId}")
                         .buildAndExpand(response.id())
@@ -75,14 +77,17 @@ public class DiscussionController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
             OffsetDateTime from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
-            OffsetDateTime to) {
+            OffsetDateTime to,
+            Authentication authentication) {
         return discussionService.listPosts(
-                keyword, projectId, courseId, labId, category, authorHandle, from, to);
+                keyword, projectId, courseId, labId, category, authorHandle, from, to,
+                authentication.getName(), isAdministrator(authentication));
     }
 
     @GetMapping("/posts/{postId}")
-    public PostResponse getPost(@PathVariable UUID postId) {
-        return discussionService.getPost(postId);
+    public PostResponse getPost(@PathVariable UUID postId, Authentication authentication) {
+        return discussionService.getPost(
+                postId, authentication.getName(), isAdministrator(authentication));
     }
 
     @PutMapping("/posts/{postId}")
@@ -111,8 +116,10 @@ public class DiscussionController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
             OffsetDateTime from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
-            OffsetDateTime to) {
-        return discussionService.scopeTimeline(scopeType, scopeId, keyword, category, from, to);
+            OffsetDateTime to,
+            Authentication authentication) {
+        return discussionService.scopeTimeline(scopeType, scopeId, keyword, category, from, to,
+                authentication.getName(), isAdministrator(authentication));
     }
 
     @PostMapping("/posts/{postId}/comments")
@@ -121,7 +128,7 @@ public class DiscussionController {
             @Valid @RequestBody CommentRequest request,
             Authentication authentication) {
         CommentResponse response = discussionService.createComment(
-                postId, request, authentication.getName());
+                postId, request, authentication.getName(), isAdministrator(authentication));
         return ResponseEntity.created(ServletUriComponentsBuilder.fromCurrentRequest()
                         .path("/{commentId}")
                         .buildAndExpand(response.id())
@@ -138,32 +145,39 @@ public class DiscussionController {
             OffsetDateTime from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
             OffsetDateTime to,
-            @RequestParam(defaultValue = "json") String format) {
+            @RequestParam(defaultValue = "json") String format,
+            Authentication authentication) {
+        boolean textFormat = "text".equalsIgnoreCase(format);
+        if (!textFormat && !"json".equalsIgnoreCase(format)) {
+            throw new InvalidRequestException("format must be json or text.");
+        }
+        if (textFormat && !hasAnyRole(authentication, "ROLE_FACULTY", "ROLE_ADMIN")) {
+            throw new AccessDeniedException("Comment manifest downloads require faculty or admin role.");
+        }
         List<CommentResponse> comments = discussionService.listComments(
-                postId, keyword, authorHandle, from, to);
-        if ("json".equalsIgnoreCase(format)) {
+                postId, keyword, authorHandle, from, to,
+                authentication.getName(), isAdministrator(authentication));
+        if (!textFormat) {
             return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(comments);
         }
-        if ("text".equalsIgnoreCase(format)) {
-            String manifest = comments.stream()
-                    .map(comment -> comment.createdAt() + " | " + comment.authorHandle()
-                            + " | " + comment.message())
-                    .reduce((first, next) -> first + System.lineSeparator() + next)
-                    .orElse("");
-            return ResponseEntity.ok()
-                    .contentType(MediaType.TEXT_PLAIN)
-                    .header(HttpHeaders.CONTENT_DISPOSITION,
-                            "attachment; filename=\"comments-" + postId + ".txt\"")
-                    .body(manifest);
-        }
-        throw new InvalidRequestException("format must be json or text.");
+        String manifest = String.join(System.lineSeparator(), comments.stream()
+                .map(comment -> comment.createdAt() + " | " + comment.authorHandle()
+                        + " | " + comment.message())
+                .toList());
+        return ResponseEntity.ok()
+                .contentType(MediaType.TEXT_PLAIN)
+                .header(HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"comments-" + postId + ".txt\"")
+                .body(manifest);
     }
 
     @GetMapping("/posts/{postId}/comments/{commentId}")
     public CommentResponse getComment(
             @PathVariable UUID postId,
-            @PathVariable UUID commentId) {
-        return discussionService.getComment(postId, commentId);
+            @PathVariable UUID commentId,
+            Authentication authentication) {
+        return discussionService.getComment(
+                postId, commentId, authentication.getName(), isAdministrator(authentication));
     }
 
     @PutMapping("/posts/{postId}/comments/{commentId}")
@@ -189,20 +203,28 @@ public class DiscussionController {
     @PatchMapping("/posts/{postId}/moderation")
     public PostResponse moderatePost(
             @PathVariable UUID postId,
-            @Valid @RequestBody ModerationRequest request) {
-        return discussionService.moderatePost(postId, request.status());
+            @Valid @RequestBody ModerationRequest request,
+            Authentication authentication) {
+        return discussionService.moderatePost(
+                postId, request.status(), authentication.getName(), isAdministrator(authentication));
     }
 
     @PatchMapping("/posts/{postId}/comments/{commentId}/moderation")
     public CommentResponse moderateComment(
             @PathVariable UUID postId,
             @PathVariable UUID commentId,
-            @Valid @RequestBody ModerationRequest request) {
-        return discussionService.moderateComment(postId, commentId, request.status());
+            @Valid @RequestBody ModerationRequest request,
+            Authentication authentication) {
+        return discussionService.moderateComment(
+                postId, commentId, request.status(), authentication.getName(), isAdministrator(authentication));
     }
 
     private boolean isAdministrator(Authentication authentication) {
+        return hasAnyRole(authentication, "ROLE_ADMIN");
+    }
+
+    private boolean hasAnyRole(Authentication authentication, String... roles) {
         return authentication.getAuthorities().stream()
-                .anyMatch(authority -> "ROLE_ADMIN".equals(authority.getAuthority()));
+                .anyMatch(authority -> java.util.Arrays.asList(roles).contains(authority.getAuthority()));
     }
 }

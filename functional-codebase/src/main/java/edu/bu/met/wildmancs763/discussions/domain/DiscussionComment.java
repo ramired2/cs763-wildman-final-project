@@ -12,6 +12,7 @@ package edu.bu.met.wildmancs763.discussions.domain;
 
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
+import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
@@ -24,6 +25,7 @@ import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.Lob;
+import edu.bu.met.wildmancs763.discussions.security.EncryptedStringConverter;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -51,6 +53,7 @@ public class DiscussionComment {
     private List<DiscussionComment> replies = new ArrayList<>();
 
     @Lob
+    @Convert(converter = EncryptedStringConverter.class)
     @Column(nullable = false)
     private String message;
 

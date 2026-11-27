@@ -20,6 +20,7 @@ import jakarta.validation.constraints.Size;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 public final class DiscussionDtos {
@@ -28,13 +29,13 @@ public final class DiscussionDtos {
     }
 
     public record PostRequest(
-            @NotBlank @Size(max = 200) String title,
+            @NotBlank @Size(max = 200) @Pattern(regexp = "^[^<>]*$") String title,
             @NotBlank @Size(max = 100000) String body,
             @NotNull PostCategory category,
-            @Size(max = 20) List<@NotBlank @Size(max = 50) String> tags,
-            @Size(max = 100) String projectId,
-            @Size(max = 100) String courseId,
-            @Size(max = 100) String labId) {
+            @Size(max = 20) List<@NotBlank @Size(max = 50) @Pattern(regexp = "^[^<>]*$") String> tags,
+            @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String projectId,
+            @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String courseId,
+            @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String labId) {
     }
 
     public record PostResponse(
@@ -79,7 +80,13 @@ public final class DiscussionDtos {
 
     public record UserRegistrationRequest(
             @NotBlank @Pattern(regexp = "^[A-Za-z0-9._-]{3,30}$") String username,
-            @NotBlank @Size(min = 12, max = 72) String password) {
+            @NotBlank @Pattern(
+                    regexp = "^(?=.*[A-Z])(?=.*[a-z])(?=.*\\d)(?=.*[^A-Za-z0-9])[^\\r\\n]{16,72}$",
+                    message = "must be 16 to 72 characters and contain uppercase, lowercase, numeric, and special characters")
+            String password,
+            @Size(max = 100) Set<@NotBlank @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String> projectIds,
+            @Size(max = 100) Set<@NotBlank @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String> courseIds,
+            @Size(max = 100) Set<@NotBlank @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String> labIds) {
     }
 
     public record UserLoginRequest(
@@ -89,14 +96,20 @@ public final class DiscussionDtos {
 
     public record UserProvisionRequest(
             @NotBlank @Pattern(regexp = "^[A-Za-z0-9._-]{3,30}$") String username,
-            @NotBlank @Size(min = 12, max = 72) String password,
-            @NotNull UserRole role) {
+            @NotBlank @Pattern(
+                    regexp = "^(?=.*[A-Z])(?=.*[a-z])(?=.*\\d)(?=.*[^A-Za-z0-9])[^\\r\\n]{16,72}$",
+                    message = "must be 16 to 72 characters and contain uppercase, lowercase, numeric, and special characters")
+            String password,
+            @NotNull UserRole role,
+            @Size(max = 100) Set<@NotBlank @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String> projectIds,
+            @Size(max = 100) Set<@NotBlank @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String> courseIds,
+            @Size(max = 100) Set<@NotBlank @Pattern(regexp = "^[A-Za-z0-9._:-]{1,100}$") String> labIds) {
     }
 
     public record UserResponse(UUID id, String username, UserRole role, OffsetDateTime createdAt) {
     }
 
-    public record CsrfResponse(String token) {
+    public record AuthResponse(String accessToken, String tokenType, UserResponse user) {
     }
 
     public record ApiError(String error) {

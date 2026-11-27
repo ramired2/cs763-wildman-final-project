@@ -19,11 +19,14 @@ import edu.bu.met.wildmancs763.discussions.api.InvalidRequestException;
 import edu.bu.met.wildmancs763.discussions.api.ResourceNotFoundException;
 import edu.bu.met.wildmancs763.discussions.domain.DiscussionComment;
 import edu.bu.met.wildmancs763.discussions.domain.DiscussionPost;
+import edu.bu.met.wildmancs763.discussions.domain.DiscussionUser;
 import edu.bu.met.wildmancs763.discussions.domain.ModerationStatus;
 import edu.bu.met.wildmancs763.discussions.domain.PostCategory;
 import edu.bu.met.wildmancs763.discussions.domain.ScopeType;
 import edu.bu.met.wildmancs763.discussions.repository.DiscussionCommentRepository;
 import edu.bu.met.wildmancs763.discussions.repository.DiscussionPostRepository;
+import edu.bu.met.wildmancs763.discussions.repository.DiscussionUserRepository;
+import org.owasp.html.PolicyFactory;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -44,17 +47,24 @@ public class DiscussionService {
 
     private final DiscussionPostRepository postRepository;
     private final DiscussionCommentRepository commentRepository;
+    private final DiscussionUserRepository userRepository;
+    private final PolicyFactory htmlPolicyFactory;
 
     public DiscussionService(
             DiscussionPostRepository postRepository,
-            DiscussionCommentRepository commentRepository) {
+            DiscussionCommentRepository commentRepository,
+            DiscussionUserRepository userRepository,
+            PolicyFactory htmlPolicyFactory) {
         this.postRepository = postRepository;
         this.commentRepository = commentRepository;
+        this.userRepository = userRepository;
+        this.htmlPolicyFactory = htmlPolicyFactory;
     }
 
-    public PostResponse createPost(PostRequest request, String authorHandle) {
+    public PostResponse createPost(PostRequest request, String authorHandle, boolean administrator) {
         DiscussionPost post = new DiscussionPost();
         applyPostRequest(post, request);
+        ensureScopeAccess(post.getScopeType(), post.getScopeId(), authorHandle, administrator);
         post.setAuthorHandle(authorHandle);
         return toPostResponse(postRepository.save(post));
     }
@@ -68,10 +78,13 @@ public class DiscussionService {
             PostCategory category,
             String authorHandle,
             OffsetDateTime from,
-            OffsetDateTime to) {
+            OffsetDateTime to,
+            String actor,
+            boolean administrator) {
         validateRange(from, to);
         return postRepository.findAll().stream()
                 .filter(post -> post.getModerationStatus() != ModerationStatus.HIDDEN_BY_MODERATOR)
+                .filter(post -> canAccessScope(post.getScopeType(), post.getScopeId(), actor, administrator))
                 .filter(matchesKeyword(keyword))
                 .filter(post -> matchesScope(post, ScopeType.PROJECT, projectId))
                 .filter(post -> matchesScope(post, ScopeType.COURSE, courseId))
@@ -85,21 +98,22 @@ public class DiscussionService {
     }
 
     @Transactional(readOnly = true)
-    public PostResponse getPost(UUID postId) {
-        return toPostResponse(requireVisiblePost(postId));
+    public PostResponse getPost(UUID postId, String actor, boolean administrator) {
+        return toPostResponse(requireAccessiblePost(postId, actor, administrator));
     }
 
     public PostResponse updatePost(
             UUID postId, PostRequest request, String authorHandle, boolean administrator) {
-        DiscussionPost post = requirePost(postId);
-        ensureCanManage(post.getAuthorHandle(), authorHandle, administrator);
+        DiscussionPost post = requireAccessiblePost(postId, authorHandle, administrator);
+        ensureCanManage(post.getAuthorHandle(), authorHandle);
         applyPostRequest(post, request);
+        ensureScopeAccess(post.getScopeType(), post.getScopeId(), authorHandle, administrator);
         return toPostResponse(postRepository.saveAndFlush(post));
     }
 
     public void deletePost(UUID postId, String authorHandle, boolean administrator) {
-        DiscussionPost post = requirePost(postId);
-        ensureCanManage(post.getAuthorHandle(), authorHandle, administrator);
+        DiscussionPost post = requireAccessiblePost(postId, authorHandle, administrator);
+        ensureCanManage(post.getAuthorHandle(), authorHandle);
         postRepository.delete(post);
     }
 
@@ -110,13 +124,17 @@ public class DiscussionService {
             String keyword,
             PostCategory category,
             OffsetDateTime from,
-            OffsetDateTime to) {
+            OffsetDateTime to,
+            String actor,
+            boolean administrator) {
         ScopeType scopeType = ScopeType.fromPath(scopeTypeValue);
         validateScopeId(scopeId);
+        ensureScopeAccess(scopeType, scopeId, actor, administrator);
         validateRange(from, to);
         return postRepository.findAll().stream()
                 .filter(post -> post.getModerationStatus() != ModerationStatus.HIDDEN_BY_MODERATOR)
-                .filter(post -> post.getScopeType() == scopeType && post.getScopeId().equals(scopeId))
+                .filter(post -> post.getScopeType() == scopeType
+                        && post.getScopeId().equalsIgnoreCase(scopeId.trim()))
                 .filter(matchesKeyword(keyword))
                 .filter(post -> category == null || post.getCategory() == category)
                 .filter(post -> withinRange(post.getCreatedAt(), from, to))
@@ -125,8 +143,9 @@ public class DiscussionService {
                 .toList();
     }
 
-    public CommentResponse createComment(UUID postId, CommentRequest request, String authorHandle) {
-        DiscussionPost post = requireVisiblePost(postId);
+    public CommentResponse createComment(
+            UUID postId, CommentRequest request, String authorHandle, boolean administrator) {
+        DiscussionPost post = requireAccessiblePost(postId, authorHandle, administrator);
         DiscussionComment parent = null;
         if (request.parentCommentId() != null) {
             parent = requireComment(postId, request.parentCommentId());
@@ -138,7 +157,7 @@ public class DiscussionService {
         DiscussionComment comment = new DiscussionComment();
         comment.setPost(post);
         comment.setParentComment(parent);
-        comment.setMessage(request.message().trim());
+        comment.setMessage(sanitizeRichText(request.message()));
         comment.setAuthorHandle(authorHandle);
         return toCommentResponse(commentRepository.save(comment));
     }
@@ -149,8 +168,10 @@ public class DiscussionService {
             String keyword,
             String authorHandle,
             OffsetDateTime from,
-            OffsetDateTime to) {
-        requireVisiblePost(postId);
+            OffsetDateTime to,
+            String actor,
+            boolean administrator) {
+        requireAccessiblePost(postId, actor, administrator);
         validateRange(from, to);
         return commentRepository.findByPost_IdOrderByCreatedAtAscIdAsc(postId).stream()
                 .filter(this::isVisible)
@@ -162,7 +183,8 @@ public class DiscussionService {
     }
 
     @Transactional(readOnly = true)
-    public CommentResponse getComment(UUID postId, UUID commentId) {
+    public CommentResponse getComment(UUID postId, UUID commentId, String actor, boolean administrator) {
+        requireAccessiblePost(postId, actor, administrator);
         DiscussionComment comment = requireComment(postId, commentId);
         if (!isVisible(comment)) {
             throw new ResourceNotFoundException("Comment not found.");
@@ -176,29 +198,34 @@ public class DiscussionService {
             CommentUpdateRequest request,
             String authorHandle,
             boolean administrator) {
+        requireAccessiblePost(postId, authorHandle, administrator);
         DiscussionComment comment = requireComment(postId, commentId);
         if (!isVisible(comment)) {
             throw new ResourceNotFoundException("Comment not found.");
         }
-        ensureCanManage(comment.getAuthorHandle(), authorHandle, administrator);
-        comment.setMessage(request.message().trim());
+        ensureCanManage(comment.getAuthorHandle(), authorHandle);
+        comment.setMessage(sanitizeRichText(request.message()));
         return toCommentResponse(commentRepository.saveAndFlush(comment));
     }
 
     public void deleteComment(
             UUID postId, UUID commentId, String authorHandle, boolean administrator) {
+        requireAccessiblePost(postId, authorHandle, administrator);
         DiscussionComment comment = requireComment(postId, commentId);
-        ensureCanManage(comment.getAuthorHandle(), authorHandle, administrator);
+        ensureCanManage(comment.getAuthorHandle(), authorHandle);
         commentRepository.delete(comment);
     }
 
-    public PostResponse moderatePost(UUID postId, ModerationStatus status) {
-        DiscussionPost post = requirePost(postId);
+    public PostResponse moderatePost(
+            UUID postId, ModerationStatus status, String actor, boolean administrator) {
+        DiscussionPost post = requireScopeAccessiblePost(postId, actor, administrator);
         post.setModerationStatus(status);
         return toPostResponse(postRepository.saveAndFlush(post));
     }
 
-    public CommentResponse moderateComment(UUID postId, UUID commentId, ModerationStatus status) {
+    public CommentResponse moderateComment(
+            UUID postId, UUID commentId, ModerationStatus status, String actor, boolean administrator) {
+        requireScopeAccessiblePost(postId, actor, administrator);
         DiscussionComment comment = requireComment(postId, commentId);
         comment.setModerationStatus(status);
         return toCommentResponse(commentRepository.saveAndFlush(comment));
@@ -240,11 +267,11 @@ public class DiscussionService {
         }
 
         post.setTitle(request.title().trim());
-        post.setBody(request.body().trim());
+        post.setBody(sanitizeRichText(request.body()));
         post.setCategory(request.category());
         post.setTags(new ArrayList<>(normalizedTags));
         post.setScopeType(scopeType);
-        post.setScopeId(scopeId.trim());
+        post.setScopeId(scopeId.trim().toLowerCase(Locale.ROOT));
     }
 
     private DiscussionPost requirePost(UUID postId) {
@@ -255,6 +282,22 @@ public class DiscussionService {
     private DiscussionPost requireVisiblePost(UUID postId) {
         DiscussionPost post = requirePost(postId);
         if (post.getModerationStatus() == ModerationStatus.HIDDEN_BY_MODERATOR) {
+            throw new ResourceNotFoundException("Post not found.");
+        }
+        return post;
+    }
+
+    private DiscussionPost requireAccessiblePost(UUID postId, String actor, boolean administrator) {
+        DiscussionPost post = requireVisiblePost(postId);
+        if (!canAccessScope(post.getScopeType(), post.getScopeId(), actor, administrator)) {
+            throw new ResourceNotFoundException("Post not found.");
+        }
+        return post;
+    }
+
+    private DiscussionPost requireScopeAccessiblePost(UUID postId, String actor, boolean administrator) {
+        DiscussionPost post = requirePost(postId);
+        if (!canAccessScope(post.getScopeType(), post.getScopeId(), actor, administrator)) {
             throw new ResourceNotFoundException("Post not found.");
         }
         return post;
@@ -311,10 +354,42 @@ public class DiscussionService {
         return !StringUtils.hasText(requested) || actual.equalsIgnoreCase(requested.trim());
     }
 
-    private void ensureCanManage(String contentAuthor, String actor, boolean administrator) {
-        if (!administrator && !contentAuthor.equalsIgnoreCase(actor)) {
-            throw new AccessDeniedException("Only the author or an administrator can edit or delete this content.");
+    private void ensureCanManage(String contentAuthor, String actor) {
+        if (!contentAuthor.equalsIgnoreCase(actor)) {
+            throw new AccessDeniedException("Only the author can edit or delete this content.");
         }
+    }
+
+    private void ensureScopeAccess(
+            ScopeType scopeType, String scopeId, String actor, boolean administrator) {
+        if (!canAccessScope(scopeType, scopeId, actor, administrator)) {
+            throw new AccessDeniedException("You are not assigned to this discussion scope.");
+        }
+    }
+
+    private boolean canAccessScope(
+            ScopeType scopeType, String scopeId, String actor, boolean administrator) {
+        if (administrator) {
+            return true;
+        }
+        DiscussionUser user = userRepository.findByUsername(actor.toLowerCase(Locale.ROOT)).orElse(null);
+        if (user == null) {
+            return false;
+        }
+        String normalizedScopeId = scopeId.toLowerCase(Locale.ROOT);
+        return switch (scopeType) {
+            case PROJECT -> user.getProjectIds().contains(normalizedScopeId);
+            case COURSE -> user.getCourseIds().contains(normalizedScopeId);
+            case LAB -> user.getLabIds().contains(normalizedScopeId);
+        };
+    }
+
+    private String sanitizeRichText(String value) {
+        String sanitized = htmlPolicyFactory.sanitize(value.trim());
+        if (!StringUtils.hasText(sanitized)) {
+            throw new InvalidRequestException("Rich text must contain non-markup text.");
+        }
+        return sanitized;
     }
 
     private boolean withinRange(OffsetDateTime value, OffsetDateTime from, OffsetDateTime to) {
@@ -332,7 +407,7 @@ public class DiscussionService {
     }
 
     private void validateScopeId(String scopeId) {
-        if (!StringUtils.hasText(scopeId) || scopeId.trim().length() > 100) {
+        if (!StringUtils.hasText(scopeId) || !scopeId.trim().matches("^[A-Za-z0-9._:-]{1,100}$")) {
             throw new InvalidRequestException("Scope IDs must contain 1 to 100 non-blank characters.");
         }
     }
