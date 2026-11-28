@@ -31,4 +31,20 @@ Description: Post an interactive comment response under a targeted primary annou
 
 Endpoint: /api/v1/discussions/posts/{post_id}/comments/{comment_id}
 Verbs: PUT, DELETE, GET
-Description: Edit, delete, or fetch a specific nested comment text record. 
+Description: Edit, delete, or fetch a specific nested comment text record.
+
+## Security and Local Configuration
+
+Only `POST /api/v1/auth/login` is public. Account registration is disabled; administrators provision users through `POST /api/v1/admin/users`. Login returns a short-lived (10 minute) bearer token signed and verified with RS256. Send it as `Authorization: Bearer <accessToken>` on every other endpoint. Tokens are validated for signature, `exp`, `iss`, and `aud`. Any authenticated user may create posts/comments and read active or reported content. Only the original author (`sub`) or an administrator may edit/delete a post or comment. Faculty instructors (`FACULTY_INSTRUCTOR`; legacy `FACULTY`) and administrators alone may create Academic Announcements or change moderation status.
+
+Post titles, bodies, tags, comments, and author handles remain unencrypted for keyword and author search; rich-text bodies are sanitized with an HTML allowlist. A moderator must provide a note when setting content to `reported` or `hidden_by_moderator`. Moderation notes are encrypted at the application layer with AES-256-GCM and are returned only to faculty and administrators. Hidden posts/comments are returned only to their author, faculty, and administrators; this applies to direct reads, timelines, searches, and comment-manifest downloads. Existing content encrypted by an earlier deployment is restored to plaintext during startup, while moderation notes are encrypted and verified. Keep the encryption key stable and back it up securely; changing it requires re-encrypting stored moderation notes before deploying the new key.
+
+The application requires these environment variables at startup:
+
+- `JWT_PRIVATE_KEY`: RSA private key in PKCS#8 PEM format.
+- `JWT_PUBLIC_KEY`: matching RSA public key in SubjectPublicKeyInfo PEM format.
+- `JWT_ISSUER`: expected JWT issuer.
+- `JWT_AUDIENCE`: expected JWT audience.
+- `FIELD_ENCRYPTION_KEY`: Base64-encoded 32-byte AES key.
+
+Generate deployment-specific values outside the repository. For example, use OpenSSL to generate an RSA key pair and a random AES key, then inject their contents through the runtime environment or a secret manager. Never commit private keys, encryption keys, or populated environment files. Configure the initial administrator with `APP_BOOTSTRAP_ADMIN_USERNAME` and `APP_BOOTSTRAP_ADMIN_PASSWORD`; both must be set together and the password must meet the same policy as provisioned accounts (16–72 characters, uppercase, lowercase, digit, and special character). The default rate limit is 50 requests per client IP per minute; `RATE_LIMIT_REQUESTS_PER_MINUTE` and `MAX_REQUEST_BODY_BYTES` may be configured by deployment operators.

@@ -76,4 +76,5 @@ public class DiscussionUser {
     public OffsetDateTime getCreatedAt() {
         return createdAt;
     }
+
 }

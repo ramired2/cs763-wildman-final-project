@@ -31,10 +31,10 @@ public final class DiscussionDtos {
             @NotBlank @Size(max = 200) String title,
             @NotBlank @Size(max = 100000) String body,
             @NotNull PostCategory category,
-            @Size(max = 20) List<@NotBlank @Size(max = 50) String> tags,
-            @Size(max = 100) String projectId,
-            @Size(max = 100) String courseId,
-            @Size(max = 100) String labId) {
+            @Size(max = 20) List<@NotBlank @Pattern(regexp = "^[\\p{L}\\p{N}][\\p{L}\\p{N}._ -]{0,49}$") String> tags,
+            @Pattern(regexp = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$") String projectId,
+            @Pattern(regexp = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$") String courseId,
+            @Pattern(regexp = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$") String labId) {
     }
 
     public record PostResponse(
@@ -51,7 +51,9 @@ public final class DiscussionDtos {
             String authorHandle,
             ModerationStatus moderationStatus,
             OffsetDateTime createdAt,
-            OffsetDateTime updatedAt) {
+            OffsetDateTime updatedAt,
+            String moderationNote,
+            String moderatedBySub) {
     }
 
     public record CommentRequest(
@@ -71,15 +73,14 @@ public final class DiscussionDtos {
             String authorHandle,
             ModerationStatus moderationStatus,
             OffsetDateTime createdAt,
-            OffsetDateTime updatedAt) {
+            OffsetDateTime updatedAt,
+            String moderationNote,
+            String moderatedBySub) {
     }
 
-    public record ModerationRequest(@NotNull ModerationStatus status) {
-    }
-
-    public record UserRegistrationRequest(
-            @NotBlank @Pattern(regexp = "^[A-Za-z0-9._-]{3,30}$") String username,
-            @NotBlank @Size(min = 12, max = 72) String password) {
+    public record ModerationRequest(
+            @NotNull ModerationStatus status,
+            @Size(max = 2000) String moderationNote) {
     }
 
     public record UserLoginRequest(
@@ -89,14 +90,17 @@ public final class DiscussionDtos {
 
     public record UserProvisionRequest(
             @NotBlank @Pattern(regexp = "^[A-Za-z0-9._-]{3,30}$") String username,
-            @NotBlank @Size(min = 12, max = 72) String password,
+            @NotBlank @Pattern(
+                    regexp = "^(?=.*[A-Z])(?=.*[a-z])(?=.*\\d)(?=.*[^A-Za-z0-9])[^\\r\\n]{16,72}$",
+                    message = "must be 16 to 72 characters and contain uppercase, lowercase, a number, and a special character")
+            String password,
             @NotNull UserRole role) {
     }
 
     public record UserResponse(UUID id, String username, UserRole role, OffsetDateTime createdAt) {
     }
 
-    public record CsrfResponse(String token) {
+    public record AuthResponse(String accessToken, String tokenType, OffsetDateTime expiresAt, UserResponse user) {
     }
 
     public record ApiError(String error) {

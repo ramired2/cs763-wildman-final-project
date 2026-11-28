@@ -75,14 +75,16 @@ public class DiscussionController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
             OffsetDateTime from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
-            OffsetDateTime to) {
+            OffsetDateTime to,
+            Authentication authentication) {
         return discussionService.listPosts(
-                keyword, projectId, courseId, labId, category, authorHandle, from, to);
+                keyword, projectId, courseId, labId, category, authorHandle, from, to,
+                authentication.getName());
     }
 
     @GetMapping("/posts/{postId}")
-    public PostResponse getPost(@PathVariable UUID postId) {
-        return discussionService.getPost(postId);
+    public PostResponse getPost(@PathVariable UUID postId, Authentication authentication) {
+        return discussionService.getPost(postId, authentication.getName());
     }
 
     @PutMapping("/posts/{postId}")
@@ -91,14 +93,14 @@ public class DiscussionController {
             @Valid @RequestBody PostRequest request,
             Authentication authentication) {
         return discussionService.updatePost(
-                postId, request, authentication.getName(), isAdministrator(authentication));
+                postId, request, authentication.getName());
     }
 
     @DeleteMapping("/posts/{postId}")
     public ResponseEntity<Void> deletePost(
             @PathVariable UUID postId,
             Authentication authentication) {
-        discussionService.deletePost(postId, authentication.getName(), isAdministrator(authentication));
+        discussionService.deletePost(postId, authentication.getName());
         return ResponseEntity.noContent().build();
     }
 
@@ -111,8 +113,10 @@ public class DiscussionController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
             OffsetDateTime from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
-            OffsetDateTime to) {
-        return discussionService.scopeTimeline(scopeType, scopeId, keyword, category, from, to);
+            OffsetDateTime to,
+            Authentication authentication) {
+        return discussionService.scopeTimeline(
+                scopeType, scopeId, keyword, category, from, to, authentication.getName());
     }
 
     @PostMapping("/posts/{postId}/comments")
@@ -138,9 +142,13 @@ public class DiscussionController {
             OffsetDateTime from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
             OffsetDateTime to,
-            @RequestParam(defaultValue = "json") String format) {
+            @RequestParam(defaultValue = "json") String format,
+            Authentication authentication) {
+        if (!"text".equalsIgnoreCase(format) && !"json".equalsIgnoreCase(format)) {
+            throw new InvalidRequestException("format must be json or text.");
+        }
         List<CommentResponse> comments = discussionService.listComments(
-                postId, keyword, authorHandle, from, to);
+                postId, keyword, authorHandle, from, to, authentication.getName());
         if ("json".equalsIgnoreCase(format)) {
             return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(comments);
         }
@@ -162,8 +170,9 @@ public class DiscussionController {
     @GetMapping("/posts/{postId}/comments/{commentId}")
     public CommentResponse getComment(
             @PathVariable UUID postId,
-            @PathVariable UUID commentId) {
-        return discussionService.getComment(postId, commentId);
+            @PathVariable UUID commentId,
+            Authentication authentication) {
+        return discussionService.getComment(postId, commentId, authentication.getName());
     }
 
     @PutMapping("/posts/{postId}/comments/{commentId}")
@@ -173,7 +182,7 @@ public class DiscussionController {
             @Valid @RequestBody CommentUpdateRequest request,
             Authentication authentication) {
         return discussionService.updateComment(
-                postId, commentId, request, authentication.getName(), isAdministrator(authentication));
+                postId, commentId, request, authentication.getName());
     }
 
     @DeleteMapping("/posts/{postId}/comments/{commentId}")
@@ -182,27 +191,26 @@ public class DiscussionController {
             @PathVariable UUID commentId,
             Authentication authentication) {
         discussionService.deleteComment(
-                postId, commentId, authentication.getName(), isAdministrator(authentication));
+                postId, commentId, authentication.getName());
         return ResponseEntity.noContent().build();
     }
 
     @PatchMapping("/posts/{postId}/moderation")
     public PostResponse moderatePost(
             @PathVariable UUID postId,
-            @Valid @RequestBody ModerationRequest request) {
-        return discussionService.moderatePost(postId, request.status());
+            @Valid @RequestBody ModerationRequest request,
+            Authentication authentication) {
+        return discussionService.moderatePost(
+                postId, request.status(), request.moderationNote(), authentication.getName());
     }
 
     @PatchMapping("/posts/{postId}/comments/{commentId}/moderation")
     public CommentResponse moderateComment(
             @PathVariable UUID postId,
             @PathVariable UUID commentId,
-            @Valid @RequestBody ModerationRequest request) {
-        return discussionService.moderateComment(postId, commentId, request.status());
-    }
-
-    private boolean isAdministrator(Authentication authentication) {
-        return authentication.getAuthorities().stream()
-                .anyMatch(authority -> "ROLE_ADMIN".equals(authority.getAuthority()));
+            @Valid @RequestBody ModerationRequest request,
+            Authentication authentication) {
+        return discussionService.moderateComment(
+                postId, commentId, request.status(), request.moderationNote(), authentication.getName());
     }
 }

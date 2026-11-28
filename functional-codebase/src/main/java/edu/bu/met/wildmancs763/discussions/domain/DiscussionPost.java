@@ -69,6 +69,13 @@ public class DiscussionPost {
     @Column(nullable = false, length = 30)
     private ModerationStatus moderationStatus = ModerationStatus.ACTIVE;
 
+    @Lob
+    @Column(name = "moderation_note")
+    private String moderationNote;
+
+    @Column(name = "moderated_by_sub", length = 30)
+    private String moderatedBySub;
+
     @Column(nullable = false, updatable = false)
     private OffsetDateTime createdAt;
 
@@ -159,6 +166,22 @@ public class DiscussionPost {
 
     public void setModerationStatus(ModerationStatus moderationStatus) {
         this.moderationStatus = moderationStatus;
+    }
+
+    public String getModerationNote() {
+        return moderationNote;
+    }
+
+    public void setModerationNote(String moderationNote) {
+        this.moderationNote = moderationNote;
+    }
+
+    public String getModeratedBySub() {
+        return moderatedBySub;
+    }
+
+    public void setModeratedBySub(String moderatedBySub) {
+        this.moderatedBySub = moderatedBySub;
     }
 
     public OffsetDateTime getCreatedAt() {

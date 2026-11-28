@@ -11,7 +11,6 @@ Human verification trails:
 package edu.bu.met.wildmancs763.discussions.service;
 
 import edu.bu.met.wildmancs763.discussions.api.DiscussionDtos.UserProvisionRequest;
-import edu.bu.met.wildmancs763.discussions.api.DiscussionDtos.UserRegistrationRequest;
 import edu.bu.met.wildmancs763.discussions.api.DiscussionDtos.UserResponse;
 import edu.bu.met.wildmancs763.discussions.api.ResourceConflictException;
 import edu.bu.met.wildmancs763.discussions.api.ResourceNotFoundException;
@@ -41,10 +40,6 @@ public class UserAccountService {
         this.passwordEncoder = passwordEncoder;
     }
 
-    public UserResponse register(UserRegistrationRequest request) {
-        return createUser(request.username(), request.password(), UserRole.STUDENT);
-    }
-
     public UserResponse provision(UserProvisionRequest request) {
         return createUser(request.username(), request.password(), request.role());
     }
@@ -57,7 +52,7 @@ public class UserAccountService {
 
     public void createBootstrapAdmin(String username, String password) {
         String normalizedUsername = normalizeUsername(username);
-        validatePasswordBytes(password);
+        validatePassword(password);
         DiscussionUser existingUser = userRepository.findByUsername(normalizedUsername).orElse(null);
         if (existingUser != null) {
             if (existingUser.getRole() != UserRole.ADMIN) {
@@ -69,9 +64,12 @@ public class UserAccountService {
         persistUser(normalizedUsername, password, UserRole.ADMIN);
     }
 
-    private UserResponse createUser(String username, String password, UserRole role) {
+    private UserResponse createUser(
+            String username,
+            String password,
+            UserRole role) {
         String normalizedUsername = normalizeUsername(username);
-        validatePasswordBytes(password);
+        validatePassword(password);
         if (userRepository.existsByUsername(normalizedUsername)) {
             throw new ResourceConflictException("Username is already registered.");
         }
@@ -80,8 +78,8 @@ public class UserAccountService {
 
     private DiscussionUser persistUser(String username, String password, UserRole role) {
         try {
-            return userRepository.saveAndFlush(new DiscussionUser(
-                    username, passwordEncoder.encode(password), role));
+            DiscussionUser user = new DiscussionUser(username, passwordEncoder.encode(password), role);
+            return userRepository.saveAndFlush(user);
         } catch (DataIntegrityViolationException exception) {
             throw new ResourceConflictException("Username is already registered.");
         }
@@ -98,9 +96,11 @@ public class UserAccountService {
         return normalized;
     }
 
-    private void validatePasswordBytes(String password) {
-        if (password.length() < 12) {
-            throw new IllegalArgumentException("Password must contain at least 12 characters.");
+    private void validatePassword(String password) {
+        if (password == null || !password.matches(
+                "^(?=.*[A-Z])(?=.*[a-z])(?=.*\\d)(?=.*[^A-Za-z0-9])[^\\r\\n]{16,72}$")) {
+            throw new IllegalArgumentException(
+                    "Password must be 16 to 72 characters and contain uppercase, lowercase, a number, and a special character.");
         }
         if (password.getBytes(StandardCharsets.UTF_8).length > 72) {
             throw new IllegalArgumentException("Password must be no more than 72 UTF-8 bytes.");
@@ -108,6 +108,10 @@ public class UserAccountService {
     }
 
     private UserResponse toResponse(DiscussionUser user) {
-        return new UserResponse(user.getId(), user.getUsername(), user.getRole(), user.getCreatedAt());
+        return new UserResponse(
+                user.getId(),
+                user.getUsername(),
+                user.getRole(),
+                user.getCreatedAt());
     }
 }
